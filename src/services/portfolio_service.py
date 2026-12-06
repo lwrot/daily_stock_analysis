@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from data_provider.base import canonical_stock_code
+from sqlalchemy.exc import IntegrityError
+
+from data_provider.base import canonical_stock_code, normalize_stock_code
 from src.config import get_config
 from src.repositories.portfolio_repo import (
     DuplicateTradeDedupHashError,
@@ -29,12 +33,37 @@ except Exception:  # pragma: no cover - optional dependency path
     yf = None
 
 EPS = 1e-8
-VALID_MARKETS = {"cn", "hk", "us"}
+VALID_MARKETS = {"cn", "hk", "us", "jp", "kr", "tw", "au"}
+PARTIAL_VALUATION_MARKETS = {"jp", "kr", "tw", "au"}
 VALID_COST_METHODS = {"fifo", "avg"}
 VALID_SIDES = {"buy", "sell"}
 VALID_CASH_DIRECTIONS = {"in", "out"}
 VALID_CORPORATE_ACTIONS = {"cash_dividend", "split_adjustment"}
 PORTFOLIO_FX_REFRESH_DISABLED_REASON = "portfolio_fx_update_disabled"
+PORTFOLIO_REALTIME_QUOTE_MAX_WORKERS = 4
+
+
+def _portfolio_limitations_for_market(market: str) -> List[str]:
+    """Return explicit snapshot limitations for markets with partial valuation semantics."""
+
+    if market not in PARTIAL_VALUATION_MARKETS:
+        return []
+    return [
+        "realtime_quote_best_effort",
+        "fx_and_cost_basis_partial",
+        "sector_and_risk_metrics_limited",
+    ]
+
+
+def _merge_portfolio_limitations(*groups: Iterable[str]) -> List[str]:
+    merged: List[str] = []
+    seen: Set[str] = set()
+    for group in groups:
+        for item in group:
+            if item and item not in seen:
+                seen.add(item)
+                merged.append(item)
+    return merged
 
 
 class PortfolioConflictError(Exception):
@@ -68,6 +97,16 @@ class PortfolioOversellError(ValueError):
 class _AvgState:
     quantity: float = 0.0
     total_cost: float = 0.0
+
+
+@dataclass(frozen=True)
+class _ResolvedPositionPrice:
+    price: float
+    source: str
+    price_date: Optional[date]
+    is_stale: bool
+    is_available: bool
+    provider: Optional[str] = None
 
 
 class PortfolioService:
@@ -147,6 +186,15 @@ class PortfolioService:
     # ------------------------------------------------------------------
     # Event writes
     # ------------------------------------------------------------------
+    def portfolio_write_session(self):
+        """Yield a write transaction the caller owns and must exit.
+
+        A batch import holds this across its conflict check and every insert, so
+        a concurrent writer (e.g. the Portfolio API) cannot interleave between
+        them: SQLite serializes writers at ``BEGIN IMMEDIATE``.
+        """
+        return self.repo.portfolio_write_session()
+
     def record_trade(
         self,
         *,
@@ -164,56 +212,146 @@ class PortfolioService:
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
     ) -> Dict[str, Any]:
+        with self.repo.portfolio_write_session() as session:
+            return self._record_trade_in_session(
+                session=session,
+                account_id=account_id,
+                symbol=symbol,
+                trade_date=trade_date,
+                side=side,
+                quantity=quantity,
+                price=price,
+                fee=fee,
+                tax=tax,
+                market=market,
+                currency=currency,
+                trade_uid=trade_uid,
+                dedup_hash=dedup_hash,
+                note=note,
+            )
+
+    def record_trade_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        symbol: str,
+        trade_date: date,
+        side: str,
+        quantity: float,
+        price: float,
+        fee: float = 0.0,
+        tax: float = 0.0,
+        market: Optional[str] = None,
+        currency: Optional[str] = None,
+        trade_uid: Optional[str] = None,
+        dedup_hash: Optional[str] = None,
+        note: Optional[str] = None,
+        defer_future_validation: bool = False,
+    ) -> Dict[str, Any]:
+        """Insert one trade into an already-open write transaction.
+
+        A batch may defer validation of later sales until all of a symbol's
+        trades have been staged. It must then validate the affected position
+        timelines before releasing its savepoint.
+        """
+        with session.begin_nested():
+            return self._record_trade_in_session(
+                session=session,
+                account_id=account_id,
+                symbol=symbol,
+                trade_date=trade_date,
+                side=side,
+                quantity=quantity,
+                price=price,
+                fee=fee,
+                tax=tax,
+                market=market,
+                currency=currency,
+                trade_uid=trade_uid,
+                dedup_hash=dedup_hash,
+                note=note,
+                defer_future_validation=defer_future_validation,
+            )
+
+    def _record_trade_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        symbol: str,
+        trade_date: date,
+        side: str,
+        quantity: float,
+        price: float,
+        fee: float = 0.0,
+        tax: float = 0.0,
+        market: Optional[str] = None,
+        currency: Optional[str] = None,
+        trade_uid: Optional[str] = None,
+        dedup_hash: Optional[str] = None,
+        note: Optional[str] = None,
+        defer_future_validation: bool = False,
+    ) -> Dict[str, Any]:
         side_norm = (side or "").strip().lower()
         if side_norm not in VALID_SIDES:
             raise ValueError("side must be buy or sell")
+        for field, value in (("quantity", quantity), ("price", price), ("fee", fee), ("tax", tax)):
+            if not math.isfinite(value):
+                raise ValueError(f"{field} must be finite")
         if quantity <= 0 or price <= 0:
             raise ValueError("quantity and price must be > 0")
         if fee < 0 or tax < 0:
             raise ValueError("fee and tax must be >= 0")
-        symbol_norm = canonical_stock_code(symbol)
+        symbol_norm = self._normalize_symbol_for_storage(symbol)
         if not symbol_norm:
             raise ValueError("symbol is required")
         trade_uid_norm = (trade_uid or "").strip() or None
         dedup_hash_norm = (dedup_hash or "").strip() or None
         try:
-            with self.repo.portfolio_write_session() as session:
-                account = self._require_active_account_in_session(session=session, account_id=account_id)
-                market_norm = self._normalize_market(market or account.market)
-                currency_norm = self._normalize_currency(currency or self._default_currency_for_market(market_norm))
-                self._validate_trade_identity(
+            account = self._require_active_account_in_session(session=session, account_id=account_id)
+            market_norm = self._normalize_market(market or account.market)
+            currency_norm = self._normalize_currency(currency or self._default_currency_for_market(market_norm))
+            self._validate_trade_identity(
+                account_id=account_id,
+                trade_uid=trade_uid_norm,
+                dedup_hash=dedup_hash_norm,
+                session=session,
+            )
+            if side_norm == "sell":
+                self._normalize_symbol_for_position(symbol, strict=True)
+            if side_norm == "sell" and defer_future_validation:
+                self._validate_sell_quantity(
                     account_id=account_id,
-                    trade_uid=trade_uid_norm,
-                    dedup_hash=dedup_hash_norm,
-                    session=session,
-                )
-                if side_norm == "sell":
-                    self._validate_sell_quantity(
-                        account_id=account_id,
-                        symbol=symbol_norm,
-                        market=market_norm,
-                        currency=currency_norm,
-                        trade_date=trade_date,
-                        quantity=float(quantity),
-                        session=session,
-                    )
-                row = self.repo.add_trade_in_session(
-                    session=session,
-                    account_id=account_id,
-                    trade_uid=trade_uid_norm,
-                    symbol=symbol_norm,
+                    symbol=symbol,
                     market=market_norm,
                     currency=currency_norm,
                     trade_date=trade_date,
-                    side=side_norm,
                     quantity=float(quantity),
-                    price=float(price),
-                    fee=float(fee),
-                    tax=float(tax),
-                    note=(note or "").strip() or None,
-                    dedup_hash=dedup_hash_norm,
+                    session=session,
                 )
-                return {"id": int(row.id)}
+            row = self.repo.add_trade_in_session(
+                session=session,
+                account_id=account_id,
+                trade_uid=trade_uid_norm,
+                symbol=symbol_norm,
+                market=market_norm,
+                currency=currency_norm,
+                trade_date=trade_date,
+                side=side_norm,
+                quantity=float(quantity),
+                price=float(price),
+                fee=float(fee),
+                tax=float(tax),
+                note=(note or "").strip() or None,
+                dedup_hash=dedup_hash_norm,
+            )
+            if side_norm == "sell" and not defer_future_validation:
+                self.validate_position_timeline_in_session(
+                    session=session, account_id=account_id, symbol=symbol_norm,
+                    market=market_norm, currency=currency_norm,
+                )
+            return {"id": int(row.id)}
         except (DuplicateTradeUidError, DuplicateTradeDedupHashError) as exc:
             raise PortfolioConflictError(str(exc)) from exc
 
@@ -226,25 +364,51 @@ class PortfolioService:
         amount: float,
         currency: Optional[str] = None,
         note: Optional[str] = None,
+        source_uid: Optional[str] = None,
     ) -> Dict[str, Any]:
         direction_norm = (direction or "").strip().lower()
         if direction_norm not in VALID_CASH_DIRECTIONS:
             raise ValueError("direction must be in or out")
+        if not math.isfinite(amount):
+            raise ValueError("amount must be finite")
         if amount <= 0:
             raise ValueError("amount must be > 0")
-        with self.repo.portfolio_write_session() as session:
-            account = self._require_active_account_in_session(session=session, account_id=account_id)
-            currency_norm = self._normalize_currency(currency or account.base_currency)
-            row = self.repo.add_cash_ledger_in_session(
-                session=session,
-                account_id=account_id,
-                event_date=event_date,
-                direction=direction_norm,
-                amount=float(amount),
-                currency=currency_norm,
-                note=(note or "").strip() or None,
-            )
-            return {"id": int(row.id)}
+        source_uid_norm = (source_uid or "").strip() or None
+        try:
+            with self.repo.portfolio_write_session() as session:
+                account = self._require_active_account_in_session(session=session, account_id=account_id)
+                if source_uid_norm and self.repo.has_cash_source_uid_in_session(
+                    session=session, account_id=account_id, source_uid=source_uid_norm
+                ):
+                    raise PortfolioConflictError(
+                        f"Duplicate cash source_uid for account_id={account_id}: {source_uid_norm}"
+                    )
+                currency_norm = self._normalize_currency(currency or account.base_currency)
+                row = self.repo.add_cash_ledger_in_session(
+                    session=session,
+                    account_id=account_id,
+                    event_date=event_date,
+                    direction=direction_norm,
+                    amount=float(amount),
+                    currency=currency_norm,
+                    note=(note or "").strip() or None,
+                    source_uid=source_uid_norm,
+                )
+                return {"id": int(row.id)}
+        except IntegrityError as exc:
+            # The partial UNIQUE index on (account_id, source_uid) is the
+            # authoritative guard: a concurrent sync can pass the pre-insert
+            # check and then collide at flush/commit time. Only that collision may
+            # be reported as a duplicate — unrelated integrity failures (FK/NOT
+            # NULL/CHECK from the same block) must surface unchanged.
+            err_text = str(getattr(exc, "orig", exc)).lower()
+            if source_uid_norm and (
+                "ix_portfolio_cash_source_uid" in err_text or "unique" in err_text
+            ):
+                raise PortfolioConflictError(
+                    f"Duplicate cash source_uid for account_id={account_id}: {source_uid_norm}"
+                ) from exc
+            raise
 
     def record_corporate_action(
         self,
@@ -263,6 +427,10 @@ class PortfolioService:
         if action_type_norm not in VALID_CORPORATE_ACTIONS:
             raise ValueError("action_type must be cash_dividend or split_adjustment")
 
+        for field, value in (("cash_dividend_per_share", cash_dividend_per_share), ("split_ratio", split_ratio)):
+            if value is not None and not math.isfinite(value):
+                raise ValueError(f"{field} must be finite")
+
         if action_type_norm == "cash_dividend":
             if cash_dividend_per_share is None or cash_dividend_per_share < 0:
                 raise ValueError("cash_dividend_per_share must be >= 0 for cash_dividend")
@@ -273,7 +441,7 @@ class PortfolioService:
             account = self._require_active_account_in_session(session=session, account_id=account_id)
             market_norm = self._normalize_market(market or account.market)
             currency_norm = self._normalize_currency(currency or self._default_currency_for_market(market_norm))
-            symbol_norm = canonical_stock_code(symbol)
+            symbol_norm = self._normalize_symbol_for_storage(symbol)
             if not symbol_norm:
                 raise ValueError("symbol is required")
             row = self.repo.add_corporate_action_in_session(
@@ -319,10 +487,10 @@ class PortfolioService:
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("date_from must be <= date_to")
 
-        symbol_norm: Optional[str] = None
+        symbol_filters: Optional[List[str]] = None
         if symbol is not None and symbol.strip():
-            symbol_norm = canonical_stock_code(symbol)
-            if not symbol_norm:
+            symbol_filters = self._build_symbol_filter_values(symbol)
+            if not symbol_filters:
                 raise ValueError("symbol is invalid")
 
         side_norm: Optional[str] = None
@@ -335,7 +503,7 @@ class PortfolioService:
             account_id=account_id,
             date_from=date_from,
             date_to=date_to,
-            symbol=symbol_norm,
+            symbols=symbol_filters,
             side=side_norm,
             page=page,
             page_size=page_size,
@@ -401,10 +569,10 @@ class PortfolioService:
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ValueError("date_from must be <= date_to")
 
-        symbol_norm: Optional[str] = None
+        symbol_filters: Optional[List[str]] = None
         if symbol is not None and symbol.strip():
-            symbol_norm = canonical_stock_code(symbol)
-            if not symbol_norm:
+            symbol_filters = self._build_symbol_filter_values(symbol)
+            if not symbol_filters:
                 raise ValueError("symbol is invalid")
 
         action_norm: Optional[str] = None
@@ -417,7 +585,7 @@ class PortfolioService:
             account_id=account_id,
             date_from=date_from,
             date_to=date_to,
-            symbol=symbol_norm,
+            symbols=symbol_filters,
             action_type=action_norm,
             page=page,
             page_size=page_size,
@@ -438,7 +606,10 @@ class PortfolioService:
         account_id: Optional[int] = None,
         as_of: Optional[date] = None,
         cost_method: str = "fifo",
+        include_realtime: bool = True,
+        read_only: bool = False,
     ) -> Dict[str, Any]:
+        """Replay holdings; read-only callers skip live quotes and snapshot writes."""
         as_of_date = as_of or date.today()
         method = self._normalize_cost_method(cost_method)
 
@@ -459,31 +630,42 @@ class PortfolioService:
             "fee_total": 0.0,
             "tax_total": 0.0,
             "fx_stale": False,
+            "limitations": [],
         }
 
         for account in account_rows:
-            account_snapshot = self._replay_account(account=account, as_of_date=as_of_date, cost_method=method)
-
-            self.repo.replace_positions_lots_and_snapshot(
-                account_id=account.id,
-                snapshot_date=as_of_date,
+            account_snapshot = self._replay_account(
+                account=account,
+                as_of_date=as_of_date,
                 cost_method=method,
-                base_currency=account.base_currency,
-                total_cash=account_snapshot["total_cash"],
-                total_market_value=account_snapshot["total_market_value"],
-                total_equity=account_snapshot["total_equity"],
-                unrealized_pnl=account_snapshot["unrealized_pnl"],
-                realized_pnl=account_snapshot["realized_pnl"],
-                fee_total=account_snapshot["fee_total"],
-                tax_total=account_snapshot["tax_total"],
-                fx_stale=account_snapshot["fx_stale"],
-                payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
-                positions=account_snapshot["positions_cache"],
-                lots=account_snapshot["lots_cache"],
-                valuation_currency=account.base_currency,
+                include_realtime=include_realtime and not read_only,
             )
 
+            if not read_only:
+                self.repo.replace_positions_lots_and_snapshot(
+                    account_id=account.id,
+                    snapshot_date=as_of_date,
+                    cost_method=method,
+                    base_currency=account.base_currency,
+                    total_cash=account_snapshot["total_cash"],
+                    total_market_value=account_snapshot["total_market_value"],
+                    total_equity=account_snapshot["total_equity"],
+                    unrealized_pnl=account_snapshot["unrealized_pnl"],
+                    realized_pnl=account_snapshot["realized_pnl"],
+                    fee_total=account_snapshot["fee_total"],
+                    tax_total=account_snapshot["tax_total"],
+                    fx_stale=account_snapshot["fx_stale"],
+                    payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
+                    positions=account_snapshot["positions_cache"],
+                    lots=account_snapshot["lots_cache"],
+                    valuation_currency=account.base_currency,
+                )
+
             accounts_payload.append(account_snapshot["public"])
+            aggregate["limitations"] = _merge_portfolio_limitations(
+                aggregate["limitations"],
+                account_snapshot["public"].get("limitations", []),
+            )
 
             cash_cny, stale_cash, _ = self._convert_amount(
                 amount=account_snapshot["total_cash"],
@@ -497,6 +679,7 @@ class PortfolioService:
                 to_currency=aggregate_currency,
                 as_of_date=as_of_date,
             )
+            account_snapshot["public"]["total_market_value_aggregate"] = round(mv_cny, 6)
             eq_cny, stale_eq, _ = self._convert_amount(
                 amount=account_snapshot["total_equity"],
                 from_currency=account.base_currency,
@@ -560,6 +743,8 @@ class PortfolioService:
             "fee_total": round(aggregate["fee_total"], 6),
             "tax_total": round(aggregate["tax_total"], 6),
             "fx_stale": aggregate["fx_stale"],
+            "data_quality": "partial" if aggregate["limitations"] else "ok",
+            "limitations": aggregate["limitations"],
             "accounts": accounts_payload,
         }
 
@@ -627,33 +812,50 @@ class PortfolioService:
         quantity: float,
         session: Optional[Any] = None,
     ) -> None:
-        key = (
-            canonical_stock_code(symbol),
-            self._normalize_market(market),
-            self._normalize_currency(currency),
-        )
-        available_quantity = self._calculate_available_quantity(
+        key = self._position_key(symbol, market, currency, strict=True)
+        fifo_lots, avg_state = self._replay_position_quantities(
             account_id=account_id,
             key=key,
             as_of_date=trade_date,
             session=session,
         )
-        if available_quantity + EPS < quantity:
-            raise PortfolioOversellError(
-                symbol=key[0],
-                trade_date=trade_date,
-                requested_quantity=quantity,
-                available_quantity=available_quantity,
-            )
+        self._consume_fifo_lots(fifo_lots, quantity, key[0], trade_date)
+        self._consume_avg_position(avg_state, quantity, key[0], trade_date)
 
-    def _calculate_available_quantity(
+    def validate_position_timeline_in_session(
+        self, *, session: Any, account_id: int, symbol: str, market: str, currency: str,
+    ) -> None:
+        """Check the staged position and all later sales under both FIFO and avg replay."""
+        self._replay_position_quantities(
+            account_id=account_id,
+            key=self._position_key(symbol, market, currency, strict=True),
+            as_of_date=date.max,
+            session=session,
+        )
+
+    @classmethod
+    def _position_key(
+        cls,
+        symbol: str,
+        market: str,
+        currency: str,
+        *,
+        strict: bool = False,
+    ) -> Tuple[str, str, str]:
+        return (
+            cls._normalize_symbol_for_position(symbol, strict=strict),
+            cls._normalize_market(market),
+            cls._normalize_currency(currency),
+        )
+
+    def _replay_position_quantities(
         self,
         *,
         account_id: int,
         key: Tuple[str, str, str],
         as_of_date: date,
         session: Optional[Any] = None,
-    ) -> float:
+    ) -> Tuple[List[Dict[str, Any]], _AvgState]:
         if session is None:
             trades = self.repo.list_trades(account_id, as_of=as_of_date)
             corporate_actions = self.repo.list_corporate_actions(account_id, as_of=as_of_date)
@@ -665,31 +867,31 @@ class PortfolioService:
                 as_of=as_of_date,
             )
 
+        target_symbol, target_market, target_currency = key
         events = []
         for row in corporate_actions:
-            event_key = (
-                canonical_stock_code(row.symbol),
-                self._normalize_market(row.market),
-                self._normalize_currency(row.currency),
-            )
-            if event_key == key:
+            if (
+                (row.market or "").strip().lower() == target_market
+                and (row.currency or "").strip().upper() == target_currency
+                and self._normalize_symbol_for_position(row.symbol) == target_symbol
+            ):
                 events.append(("corp", row.effective_date, row.id, row))
         for row in trades:
-            event_key = (
-                canonical_stock_code(row.symbol),
-                self._normalize_market(row.market),
-                self._normalize_currency(row.currency),
-            )
-            if event_key == key:
+            if (
+                (row.market or "").strip().lower() == target_market
+                and (row.currency or "").strip().upper() == target_currency
+                and self._normalize_symbol_for_position(row.symbol) == target_symbol
+            ):
                 events.append(("trade", row.trade_date, row.id, row))
 
-        # Quantity validation only depends on position-changing events for one symbol.
+        # Quantity validation only depends on position-changing events for one position.
         # Cash ledger entries do not affect shares held, so we keep the same corp->trade
         # ordering as full replay without pulling unrelated cash events into this path.
         event_priority = {"corp": 1, "trade": 2}
         events.sort(key=lambda item: (item[1], event_priority[item[0]], item[2]))
 
-        quantity_held = 0.0
+        fifo_lots: List[Dict[str, Any]] = []
+        avg_state = _AvgState()
         for event_type, event_date, _, event in events:
             if event_type == "corp":
                 action_type = (event.action_type or "").strip().lower()
@@ -700,7 +902,9 @@ class PortfolioService:
                     raise ValueError(f"Invalid split_ratio for {key[0]}")
                 if abs(split_ratio - 1.0) <= EPS:
                     continue
-                quantity_held *= split_ratio
+                for lot in fifo_lots:
+                    lot["remaining_quantity"] *= split_ratio
+                avg_state.quantity *= split_ratio
                 continue
 
             qty = float(event.quantity or 0.0)
@@ -708,24 +912,25 @@ class PortfolioService:
                 raise ValueError(f"Invalid trade quantity for {key[0]}")
             side = (event.side or "").strip().lower()
             if side == "buy":
-                quantity_held += qty
+                fifo_lots.append({"remaining_quantity": qty, "unit_cost": 0.0})
+                avg_state.quantity += qty
                 continue
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
-            if quantity_held + EPS < qty:
-                raise PortfolioOversellError(
-                    symbol=key[0],
-                    trade_date=event_date,
-                    requested_quantity=qty,
-                    available_quantity=quantity_held,
-                )
-            quantity_held -= qty
-            if quantity_held <= EPS:
-                quantity_held = 0.0
 
-        return quantity_held
+            self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
+            self._consume_avg_position(avg_state, qty, key[0], event_date)
 
-    def _replay_account(self, *, account: Any, as_of_date: date, cost_method: str) -> Dict[str, Any]:
+        return fifo_lots, avg_state
+
+    def _replay_account(
+        self,
+        *,
+        account: Any,
+        as_of_date: date,
+        cost_method: str,
+        include_realtime: bool,
+    ) -> Dict[str, Any]:
         trades = self.repo.list_trades(account.id, as_of=as_of_date)
         cash_ledger = self.repo.list_cash_ledger(account.id, as_of=as_of_date)
         corporate_actions = self.repo.list_corporate_actions(account.id, as_of=as_of_date)
@@ -765,7 +970,7 @@ class PortfolioService:
 
             if event_type == "trade":
                 key = (
-                    canonical_stock_code(event.symbol),
+                    self._normalize_symbol_for_position(event.symbol),
                     self._normalize_market(event.market),
                     self._normalize_currency(event.currency),
                 )
@@ -845,7 +1050,7 @@ class PortfolioService:
 
             if event_type == "corp":
                 key = (
-                    canonical_stock_code(event.symbol),
+                    self._normalize_symbol_for_position(event.symbol),
                     self._normalize_market(event.market),
                     self._normalize_currency(event.currency),
                 )
@@ -884,6 +1089,7 @@ class PortfolioService:
             cost_method=cost_method,
             fifo_lots=fifo_lots,
             avg_state=avg_state,
+            include_realtime=include_realtime,
         )
         fx_stale = fx_stale or stale_pos
 
@@ -900,6 +1106,15 @@ class PortfolioService:
 
         unrealized_pnl_base = market_value_base - total_cost_base
         total_equity_base = total_cash_base + market_value_base
+        position_limitations = [
+            limitation
+            for position in position_rows
+            for limitation in position.get("limitations", [])
+        ]
+        limitations = _merge_portfolio_limitations(
+            _portfolio_limitations_for_market(account.market),
+            position_limitations,
+        )
 
         account_payload = {
             "account_id": account.id,
@@ -918,6 +1133,8 @@ class PortfolioService:
             "fee_total": round(fees_total_base, 6),
             "tax_total": round(taxes_total_base, 6),
             "fx_stale": fx_stale,
+            "data_quality": "partial" if limitations else "ok",
+            "limitations": limitations,
             "positions": position_rows,
         }
 
@@ -944,6 +1161,7 @@ class PortfolioService:
         cost_method: str,
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]],
         avg_state: Dict[Tuple[str, str, str], _AvgState],
+        include_realtime: bool = True,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float, float, bool]:
         position_rows: List[Dict[str, Any]] = []
         lot_rows: List[Dict[str, Any]] = []
@@ -956,6 +1174,26 @@ class PortfolioService:
             keys = list(fifo_lots.keys())
         else:
             keys = list(avg_state.keys())
+
+        active_symbols: List[str] = []
+        if include_realtime and as_of_date == date.today():
+            for key in sorted(keys):
+                symbol, _, _ = key
+                if cost_method == "fifo":
+                    qty = sum(
+                        float(lot["remaining_quantity"])
+                        for lot in fifo_lots[key]
+                        if lot["remaining_quantity"] > EPS
+                    )
+                else:
+                    qty = float(avg_state[key].quantity)
+                if qty > EPS:
+                    active_symbols.append(symbol)
+        realtime_prices = (
+            self._prefetch_realtime_position_prices(active_symbols)
+            if active_symbols
+            else None
+        )
 
         for key in sorted(keys):
             symbol, market, currency = key
@@ -987,25 +1225,39 @@ class PortfolioService:
                     }
                 )
 
-            last_price = self.repo.get_latest_close(symbol=symbol, as_of=as_of_date)
-            if last_price is None or last_price <= 0:
-                last_price = avg_cost
+            price_info = self._resolve_position_price(
+                symbol=symbol,
+                as_of_date=as_of_date,
+                realtime_prices=realtime_prices,
+                include_realtime=include_realtime,
+            )
+            last_price = price_info.price
+            limitations = _portfolio_limitations_for_market(market)
 
-            local_market_value = qty * float(last_price)
-            market_base, stale_market, _ = self._convert_amount(
-                amount=local_market_value,
-                from_currency=currency,
-                to_currency=account.base_currency,
-                as_of_date=as_of_date,
-            )
-            cost_base, stale_cost, _ = self._convert_amount(
-                amount=total_cost,
-                from_currency=currency,
-                to_currency=account.base_currency,
-                as_of_date=as_of_date,
-            )
-            unrealized_base = market_base - cost_base
-            fx_stale = fx_stale or stale_market or stale_cost
+            if price_info.is_available:
+                local_market_value = qty * float(last_price)
+                market_base, stale_market, _ = self._convert_amount(
+                    amount=local_market_value,
+                    from_currency=currency,
+                    to_currency=account.base_currency,
+                    as_of_date=as_of_date,
+                )
+                cost_base, stale_cost, _ = self._convert_amount(
+                    amount=total_cost,
+                    from_currency=currency,
+                    to_currency=account.base_currency,
+                    as_of_date=as_of_date,
+                )
+                unrealized_base = market_base - cost_base
+                fx_stale = fx_stale or stale_market or stale_cost
+            else:
+                market_base = 0.0
+                cost_base = 0.0
+                unrealized_base = 0.0
+
+            unrealized_pct = None
+            if abs(cost_base) > EPS:
+                unrealized_pct = unrealized_base / cost_base * 100.0
 
             position_rows.append(
                 {
@@ -1018,7 +1270,15 @@ class PortfolioService:
                     "last_price": round(float(last_price), 8),
                     "market_value_base": round(market_base, 8),
                     "unrealized_pnl_base": round(unrealized_base, 8),
+                    "unrealized_pnl_pct": round(unrealized_pct, 8) if unrealized_pct is not None else None,
                     "valuation_currency": account.base_currency,
+                    "price_source": price_info.source,
+                    "price_provider": price_info.provider,
+                    "price_date": price_info.price_date.isoformat() if price_info.price_date else None,
+                    "price_stale": price_info.is_stale,
+                    "price_available": price_info.is_available,
+                    "data_quality": "partial" if limitations else "ok",
+                    "limitations": limitations,
                 }
             )
 
@@ -1026,6 +1286,235 @@ class PortfolioService:
             total_cost_base += cost_base
 
         return position_rows, lot_rows, market_value_base, total_cost_base, fx_stale
+
+    def _resolve_position_price(
+        self,
+        *,
+        symbol: str,
+        as_of_date: date,
+        realtime_prices: Optional[Dict[str, Tuple[Optional[float], Optional[str]]]] = None,
+        include_realtime: bool = True,
+    ) -> _ResolvedPositionPrice:
+        today = date.today()
+
+        if include_realtime and as_of_date == today:
+            if realtime_prices is None:
+                realtime_price, provider = self._fetch_realtime_position_price(symbol)
+            else:
+                realtime_price, provider = realtime_prices.get(symbol, (None, None))
+            if realtime_price is not None and realtime_price > 0:
+                return _ResolvedPositionPrice(
+                    price=float(realtime_price),
+                    source="realtime_quote",
+                    price_date=today,
+                    is_stale=False,
+                    is_available=True,
+                    provider=provider,
+                )
+
+        close = self.repo.get_latest_close_with_date(symbol=symbol, as_of=as_of_date)
+        if close is not None:
+            close_price, close_date = close
+            if close_price > 0:
+                return _ResolvedPositionPrice(
+                    price=float(close_price),
+                    source="history_close",
+                    price_date=close_date,
+                    is_stale=close_date < as_of_date,
+                    is_available=True,
+                )
+
+        return _ResolvedPositionPrice(
+            price=0.0,
+            source="missing",
+            price_date=None,
+            is_stale=True,
+            is_available=False,
+        )
+
+    def _prefetch_realtime_position_prices(
+        self,
+        symbols: Iterable[str],
+    ) -> Dict[str, Tuple[Optional[float], Optional[str]]]:
+        unique_symbols = sorted({symbol for symbol in symbols if symbol})
+        if not unique_symbols:
+            return {}
+
+        # Bulk prefetch (when applicable) only warms the fetcher-module-level realtime cache;
+        # the manager itself is discarded so per-symbol workers cannot serialize through its
+        # per-fetcher call locks when individual reads still need a live fetch (e.g. mixed
+        # markets, cache miss, or bulk source returning fewer rows than requested).
+        if len(unique_symbols) >= 5:
+            try:
+                from data_provider.base import DataFetcherManager
+
+                DataFetcherManager().prefetch_realtime_quotes(unique_symbols)
+            except Exception as exc:
+                logger.warning("Failed to prefetch realtime portfolio quotes: %s", exc)
+
+        if len(unique_symbols) == 1:
+            symbol = unique_symbols[0]
+            return {symbol: self._fetch_realtime_position_price(symbol)}
+
+        results: Dict[str, Tuple[Optional[float], Optional[str]]] = {}
+        max_workers = min(PORTFOLIO_REALTIME_QUOTE_MAX_WORKERS, len(unique_symbols))
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="portfolio-quote") as executor:
+            futures = {
+                executor.submit(self._fetch_realtime_position_price, symbol): symbol
+                for symbol in unique_symbols
+            }
+            for future in as_completed(futures):
+                symbol = futures[future]
+                try:
+                    results[symbol] = future.result()
+                except Exception as exc:  # pragma: no cover - defensive guard for patched fetchers
+                    logger.warning("Failed to prefetch realtime portfolio price for %s: %s", symbol, exc)
+                    results[symbol] = (None, None)
+
+        return results
+
+    @staticmethod
+    def _fetch_realtime_position_price(symbol: str) -> Tuple[Optional[float], Optional[str]]:
+        try:
+            from data_provider.base import DataFetcherManager
+
+            fetcher_manager = DataFetcherManager()
+            quote = fetcher_manager.get_realtime_quote(symbol, log_final_failure=False)
+        except Exception as exc:
+            logger.warning("Failed to fetch realtime portfolio price for %s: %s", symbol, exc)
+            return None, None
+
+        if quote is None:
+            return None, None
+
+        price = getattr(quote, "price", None)
+        try:
+            numeric_price = float(price)
+        except (TypeError, ValueError):
+            return None, None
+
+        if numeric_price <= 0:
+            return None, None
+
+        source = getattr(quote, "source", None)
+        provider = getattr(source, "value", None) or (str(source) if source is not None else None)
+        return numeric_price, provider
+
+    @staticmethod
+    def _normalize_symbol_for_storage(symbol: str) -> str:
+        return canonical_stock_code(symbol)
+
+    @staticmethod
+    def _normalize_symbol_for_position(symbol: str, *, strict: bool = False) -> str:
+        if not (symbol or "").strip():
+            return ""
+
+        raw = canonical_stock_code(symbol)
+        if len(raw) >= 8 and raw[:2] in {"SH", "SZ", "BJ"} and raw[2:].isdigit():
+            return raw
+
+        if "." in raw:
+            base, suffix = raw.rsplit(".", 1)
+            if base.isdigit() and suffix in {"SH", "SS", "SZ", "BJ"}:
+                exchange = "SH" if suffix == "SS" else suffix
+                return f"{exchange}{base}"
+
+        try:
+            return canonical_stock_code(normalize_stock_code(symbol))
+        except ValueError:
+            if strict:
+                raise
+            return raw
+
+    @staticmethod
+    def _normalize_symbol(symbol: str) -> str:
+        """
+        Canonicalization for symbol filtering with exchange-qualified input preservation.
+
+        Keep explicit A-share exchange annotations (SH/SZ/BJ) intact to avoid collapsing
+        different exchange variants of the same 6-digit core code.
+        """
+        raw = canonical_stock_code(symbol)
+        if not raw:
+            return ""
+
+        if len(raw) >= 8 and raw[:2] in {"SH", "SZ", "BJ"} and raw[2:].isdigit():
+            return raw
+
+        if "." in raw:
+            base, suffix = raw.rsplit(".", 1)
+            if base.isdigit() and suffix in {"SH", "SS", "SZ", "BJ"}:
+                exchange = "SH" if suffix == "SS" else suffix
+                return f"{exchange}{base}"
+
+        return canonical_stock_code(normalize_stock_code(symbol))
+
+    @classmethod
+    def _build_symbol_filter_values(cls, symbol: str) -> List[str]:
+        original = (symbol or "").strip().upper()
+        normalized = cls._normalize_symbol(original)
+        if not normalized:
+            return []
+
+        seen: Set[str] = set()
+        values: List[str] = []
+
+        def _add(value: Optional[str]) -> None:
+            candidate = (value or "").strip().upper()
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                values.append(candidate)
+
+        _add(original)
+        _add(normalized)
+
+        if normalized.startswith("HK"):
+            hk_digits = normalized[2:]
+            if hk_digits.isdigit() and len(hk_digits) == 5:
+                legacy_hk_digits = str(int(hk_digits))
+                _add(f"HK{hk_digits}")
+                _add(f"HK{legacy_hk_digits}")
+                _add(f"{hk_digits}.HK")
+                _add(f"{legacy_hk_digits}.HK")
+            return values
+
+        explicit_exchange: Optional[str] = None
+        if len(original) >= 8 and original[:2] in {"SH", "SZ", "BJ"} and original[2:].isdigit():
+            explicit_exchange = original[:2]
+            explicit_code = original[2:]
+        elif "." in original:
+            base, suffix = original.rsplit(".", 1)
+            if base.isdigit() and suffix in {"SH", "SS", "SZ", "BJ"}:
+                explicit_exchange = "SH" if suffix == "SS" else suffix
+                explicit_code = base
+            else:
+                explicit_code = None
+        else:
+            explicit_code = None
+
+        if normalized.isdigit():
+            if len(normalized) == 6:
+                exchanges = [explicit_exchange] if explicit_exchange else ["SH", "SZ", "BJ"]
+                for exchange in exchanges:
+                    if exchange is None:
+                        continue
+                    _add(f"{exchange}{normalized}")
+                    _add(f"{normalized}.{'SS' if exchange == 'SH' else exchange}")
+                    if exchange == "SH":
+                        _add(f"{normalized}.SH")
+            return values
+
+        if explicit_exchange is not None and explicit_code is not None and explicit_code.isdigit():
+            if len(explicit_code) == 6:
+                _add(f"{explicit_exchange}{explicit_code}")
+                _add(f"{explicit_code}.{'SS' if explicit_exchange == 'SH' else explicit_exchange}")
+                if explicit_exchange == "SH":
+                    _add(f"{explicit_code}.SH")
+            elif len(normalized) == 5:
+                _add(f"HK{normalized}")
+                _add(f"{normalized}.HK")
+
+        return values
 
     @staticmethod
     def _consume_fifo_lots(
@@ -1297,6 +1786,102 @@ class PortfolioService:
             return self.repo.has_trade_uid(account_id, trade_uid)
         return self.repo.has_trade_uid_in_session(session=session, account_id=account_id, trade_uid=trade_uid)
 
+    def has_trade_uid(self, *, account_id: int, trade_uid: str) -> bool:
+        """Public idempotency probe used by broker imports before writing."""
+        if not trade_uid:
+            return False
+        return self._has_trade_uid(account_id=account_id, trade_uid=trade_uid)
+
+    def has_trade_uid_in_session(self, *, session: Any, account_id: int, trade_uid: str) -> bool:
+        """Session-scoped idempotency probe for atomic batch imports."""
+        if not trade_uid:
+            return False
+        return self.repo.has_trade_uid_in_session(session=session, account_id=account_id, trade_uid=trade_uid)
+
+    def find_same_day_trade_conflicts(
+        self,
+        *,
+        account_id: int,
+        wanted: Iterable[Tuple[str, str, str, date]],
+    ) -> List[Tuple[str, str, str, date]]:
+        """Return ``(symbol, market, currency, date)`` keys that already hold ledger trades.
+
+        The ledger replays each ``(normalized_symbol, market, currency)`` position
+        independently by ``(trade_date, id)``, so a position's same-day rows that
+        already exist cannot be interleaved with new ones in execution-time order
+        — the stored ids decide. Broker imports use this to refuse the ambiguous
+        case instead of silently producing a wrong FIFO order.
+        """
+        keys, dates = self._same_day_wanted(wanted)
+        if not keys:
+            return []
+        rows = self.repo.list_trades(account_id, max(dates))
+        return self._same_day_conflicts(rows, keys, dates)
+
+    def find_same_day_trade_conflicts_in_session(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        wanted: Iterable[Tuple[str, str, str, date]],
+    ) -> List[Tuple[str, str, str, date]]:
+        """Session-scoped variant of :meth:`find_same_day_trade_conflicts`.
+
+        Reads through the same transaction as the subsequent inserts, so the
+        check and the batch share one snapshot and cannot be raced by a
+        concurrent writer.
+        """
+        keys, dates = self._same_day_wanted(wanted)
+        if not keys:
+            return []
+        rows = self.repo.list_trades_in_session(session=session, account_id=account_id, as_of=max(dates))
+        return self._same_day_conflicts(rows, keys, dates)
+
+    @classmethod
+    def _same_day_wanted(
+        cls,
+        wanted: Iterable[Tuple[str, str, str, date]],
+    ) -> Tuple[Set[Tuple[str, str, str, date]], Set[date]]:
+        keys: Set[Tuple[str, str, str, date]] = set()
+        for symbol, market, currency, day in wanted:
+            if not (symbol and market and currency and day):
+                continue
+            keys.add(
+                (
+                    cls._normalize_symbol_for_position(symbol),
+                    cls._normalize_market(market),
+                    cls._normalize_currency(currency),
+                    day,
+                )
+            )
+        return keys, {day for _, _, _, day in keys}
+
+    @classmethod
+    def _same_day_conflicts(
+        cls,
+        rows: Iterable[Any],
+        wanted_keys: Set[Tuple[str, str, str, date]],
+        dates: Set[date],
+    ) -> List[Tuple[str, str, str, date]]:
+        wanted_scopes = {(market, currency, day) for _, market, currency, day in wanted_keys}
+        conflicts: Set[Tuple[str, str, str, date]] = set()
+        for row in rows:
+            if row.trade_date not in dates:
+                continue
+            row_market = (row.market or "").strip().lower()
+            row_currency = (row.currency or "").strip().upper()
+            if (row_market, row_currency, row.trade_date) not in wanted_scopes:
+                continue
+            row_key = (
+                cls._normalize_symbol_for_position(row.symbol),
+                row_market,
+                row_currency,
+                row.trade_date,
+            )
+            if row_key in wanted_keys:
+                conflicts.add(row_key)
+        return sorted(conflicts)
+
     def _has_trade_dedup_hash(
         self,
         *,
@@ -1388,7 +1973,7 @@ class PortfolioService:
     def _normalize_market(value: str) -> str:
         market = (value or "").strip().lower()
         if market not in VALID_MARKETS:
-            raise ValueError("market must be one of: cn, hk, us")
+            raise ValueError("market must be one of: cn, hk, us, jp, kr, tw, au")
         return market
 
     @staticmethod
@@ -1407,8 +1992,15 @@ class PortfolioService:
 
     @staticmethod
     def _default_currency_for_market(market: str) -> str:
+        if market == "au":
+            return "AUD"
         if market == "hk":
             return "HKD"
         if market == "us":
             return "USD"
         return "CNY"
+
+
+def normalize_position_key(symbol: str, market: str, currency: str) -> Tuple[str, str, str]:
+    """Return canonical ledger position key ``(normalized_symbol, market, currency)``."""
+    return PortfolioService._position_key(symbol, market, currency)
